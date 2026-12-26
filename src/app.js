@@ -1,4 +1,6 @@
 import { LEVELS, OPS, tilesFor, calculate, applyMove } from './engine.js';
+import { browserAnalytics } from './analytics.js';
+const analytics = browserAnalytics();
 
 const words = {
   fr: {
@@ -19,7 +21,7 @@ const words = {
     limitError: 'Ce résultat dépasse la limite de ce niveau :', thinking: 'Je cherche une piste…', noPath: 'Avec ces choix, la cible n’est plus accessible. Annulez un calcul ou recommencez pour explorer une autre piste.', workerError: 'La recherche a pris trop de temps. Réessayez, ou annulez un calcul pour explorer une autre piste.',
     strategy: 'Pour la dernière étape, essayez de construire ces deux nombres :', firstMove: 'Une piste pour votre prochain calcul :', solution: 'Un chemin possible', reveal: 'Voir une solution', solutionFromStart: 'Depuis les nombres du départ :',
     noTiles: 'Il reste un nombre. Annulez un calcul pour essayer un autre chemin.', distance: 'Écart avec la cible :',
-    footer: 'Les grandes idées commencent par de petits calculs.', local: 'Gratuit · Sans compte · Progression sur cet appareil', privacy: 'Votre progression reste dans ce navigateur. Cloudflare mesure les visites sans cookies de suivi.',
+    footer: 'Les grandes idées commencent par de petits calculs.', local: 'Gratuit · Sans compte · Progression sur cet appareil', privacy: 'Votre progression reste dans ce navigateur. Cloudflare mesure les visites sans cookies de suivi. Des compteurs anonymes mesurent aussi les parties, les défis et les indices, sans transmettre les calculs.',
     loadError: 'Le jeu n’a pas pu charger. Vérifiez votre connexion, puis réessayez.', retry: 'Réessayer', selected: 'sélectionné', tile: 'Nombre', mode: 'Mode de jeu', moves: 'calculs', finished: 'Défi terminé',
   },
   en: {
@@ -40,7 +42,7 @@ const words = {
     limitError: 'That result exceeds this level’s limit:', thinking: 'Looking for a way forward…', noPath: 'The target is no longer reachable with these choices. Undo a calculation or start over to try another path.', workerError: 'The search took too long. Try again, or undo a calculation to explore another path.',
     strategy: 'For your final move, try building these two numbers:', firstMove: 'One idea for your next move:', solution: 'One possible path', reveal: 'See a solution', solutionFromStart: 'From the starting numbers:',
     noTiles: 'One number left. Undo a calculation to try another path.', distance: 'Distance from the target:',
-    footer: 'Big ideas start with small calculations.', local: 'Free · No account · Progress on this device', privacy: 'Your progress stays in this browser. Cloudflare measures visits without tracking cookies.',
+    footer: 'Big ideas start with small calculations.', local: 'Free · No account · Progress on this device', privacy: 'Your progress stays in this browser. Cloudflare measures visits without tracking cookies. Anonymous counters also measure play sessions, challenges and hints, without sending your calculations.',
     loadError: 'The game couldn’t load. Check your connection and try again.', retry: 'Try again', selected: 'selected', tile: 'Number', mode: 'Game mode', moves: 'moves', finished: 'Challenge complete',
   },
 };
@@ -60,6 +62,7 @@ let sound = read('sound', false) === true;
 let stats = read('stats', {}); if (!stats || typeof stats !== 'object' || Array.isArray(stats)) stats = {};
 let recent = read('recent', {}); if (!recent || typeof recent !== 'object' || Array.isArray(recent)) recent = {};
 let pools, puzzle, tiles = [], history = [], chosen = [], op = null, serial = 0, won = false, recorded = false, helped = false;
+let roundEngaged = false;
 let hintStage = 0, hintInfo = null, searching = false, solver, requestId = 0, requestTimer;
 let timed = false, remaining = 180, paused = false, expired = false, lastTick = performance.now();
 const text = () => words[lang], level = () => LEVELS.find(l => l.id === levelId);
@@ -69,6 +72,7 @@ const count = name => { const n = stats[levelId]?.[name]; return Number.isSafeIn
 function cancelSearch() { requestId++; clearTimeout(requestTimer); solver?.terminate(); solver = null; searching = false; }
 function startRound() {
   cancelSearch();
+  roundEngaged = false;
   const last = Array.isArray(recent[levelId]) ? recent[levelId].filter(x => typeof x === 'string').slice(-24) : [];
   let available = pools[levelId].filter(p => !last.includes(p.id));
   if (!available.length) available = pools[levelId];
@@ -134,18 +138,27 @@ function chime() {
   if (!sound) return;
   try { const ctx = new AudioContext(); [523.25,659.25,783.99].forEach((f,i)=>{ const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=f;g.gain.setValueAtTime(0,ctx.currentTime);g.gain.linearRampToValueAtTime(.07,ctx.currentTime+i*.12+.01);g.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+i*.12+.35);o.connect(g).connect(ctx.destination);o.start(ctx.currentTime+i*.12);o.stop(ctx.currentTime+i*.12+.4);});setTimeout(()=>ctx.close(),1000); } catch {}
 }
+function trackPlay(event) {
+  const events = [];
+  if (!roundEngaged) { roundEngaged = true; events.push('puzzle_start'); }
+  if (event) events.push(event);
+  analytics.activity({ grade: levelId, mode: timed ? 'timed' : 'practice', language: lang }, events);
+}
 function confirm() {
   if (won||paused||expired) return;
   const result = applyMove(tiles,chosen[0],op,chosen[1],level().cap,`r${serial++}`);
   if (result.error) return;
   cancelSearch(); history.push({ before: tiles, step: result.step }); tiles=result.tiles; chosen=[];op=null;hintStage=0;hintInfo=null;
   won=tiles.some(t=>t.value===puzzle.target);
-  if(won&&!recorded) { const name=helped?'assisted':'independent';stats[levelId]={independent:count('independent'),assisted:count('assisted'),[name]:count(name)+1};save('stats',stats);recorded=true;chime(); }
+  const newlySolved = won && !recorded;
+  if(newlySolved) { const name=helped?'assisted':'independent';stats[levelId]={independent:count('independent'),assisted:count('assisted'),[name]:count(name)+1};save('stats',stats);recorded=true;chime(); }
+  trackPlay(newlySolved ? (helped ? 'puzzle_solve_assisted' : 'puzzle_solve_independent') : undefined);
   render(); announce(`${equation(result.step)}. ${won?text().success:''}`);
   document.querySelector(won?'[data-action="new"].primary':'.number-tile')?.focus({preventScroll:true});
 }
 function requestHint(full=false) {
   if(searching||paused||expired) return;
+  if (!won) trackPlay('hint_request');
   helped=true;
   if(!full&&hintInfo?.steps) {hintStage=Math.min(3,hintStage+1);render();return;}
   cancelSearch();searching=true;hintStage=full?3:1;hintInfo=null;
